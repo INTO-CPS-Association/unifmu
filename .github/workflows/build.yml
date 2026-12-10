@@ -44,7 +44,7 @@ jobs:
   macos-java-tests:
     name: Java protocol tests on macOS
     needs: build
-    runs-on: macos-14
+    runs-on: macos-latest
 
     steps:
     - uses: actions/checkout@v6
