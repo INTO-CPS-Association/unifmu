@@ -128,6 +128,14 @@ The integration tests generate FMUs and exercise them through FMPy, plus
 VDMCheck validation. They require generated assets and the Python, Java, and .NET
 runtime dependencies for the tested backends.
 
+CI also runs the FMI2 multiple-instance regression on Linux, macOS, and Windows:
+three instances of one FMU and two separately generated FMUs are instantiated
+in the same FMPy process. To run it against a built CLI archive:
+
+```bash
+python cli/tests/python_tests/run_multiple_fmus.py target/unifmu-<target>-<version>.zip
+```
+
 ```bash
 cargo test
 ```

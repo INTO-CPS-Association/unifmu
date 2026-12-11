@@ -1,10 +1,12 @@
-from common import barren_test, uninstantiating_test, instantiating_test
+from common import barren_test, fail_print, uninstantiating_test, instantiating_test
+from contextlib import ExitStack
 import ctypes
 from ctypes import c_uint8, c_ubyte
 from fmpy import read_model_description, extract
 from fmpy.fmi2 import FMU2Slave
 from fmpy.fmi3 import FMU3Slave, fmi3ValueReference, fmi3UInt64, fmi3Float64, fmi3IntervalQualifier
-from shutil import rmtree
+from shutil import copytree, rmtree
+from tempfile import TemporaryDirectory
 from fmpy.fmi2 import fmi2OK
 
 ## Overwrites the clock related functions - a convenience as fmpy as of writing
@@ -312,63 +314,55 @@ is_zipped : bool
     If true, fmu_filename points to a zip directory. If false, fmu_filename
     points to a normal directory.
 """
+def instantiate_fmi2_instances(fmu_directories):
+    def release(fmu, instantiated):
+        if instantiated[0]:
+            try:
+                fmu.terminate()
+            finally:
+                fmu.freeInstance()
+        else:
+            fmu.freeLibrary()
+
+    with ExitStack() as stack:
+        for index, directory in enumerate(fmu_directories):
+            model_description = read_model_description(directory)
+            fmu = FMU2Slave(
+                guid=model_description.guid,
+                unzipDirectory=str(directory),
+                modelIdentifier=model_description.coSimulation.modelIdentifier,
+                instanceName=f"test_instance_{index}",
+            )
+            instantiated = [False]
+            stack.callback(release, fmu, instantiated)
+            fmu.instantiate(loggingOn=True)
+            instantiated[0] = True
+
+
 def fmi2_instantiate_multiple(fmu_filename, is_zipped):
-    if is_zipped:
-        try:
-            fmu_filename = extract(fmu_filename)
-        except Exception as e:
-            print(f"TEST FAILED - fmi2_instantiate_multiple - zip extraction: {e}")
-            return
-
     try:
-        model_description = read_model_description(fmu_filename)
-
-        fmu_1 = FMU2Slave(
-            guid = model_description.guid,
-            unzipDirectory = fmu_filename,
-            modelIdentifier = model_description.coSimulation.modelIdentifier,
-            instanceName='test_instance'
-        )
-
-        fmu_2 = FMU2Slave(
-            guid = model_description.guid,
-            unzipDirectory = fmu_filename,
-            modelIdentifier = model_description.coSimulation.modelIdentifier,
-            instanceName='test_instance'
-        )
-
-        fmu_3 = FMU2Slave(
-            guid = model_description.guid,
-            unzipDirectory = fmu_filename,
-            modelIdentifier = model_description.coSimulation.modelIdentifier,
-            instanceName='test_instance'
-        )
-
-        fmu_1.instantiate(loggingOn=True)
-        fmu_2.instantiate(loggingOn=True)
-        fmu_3.instantiate(loggingOn=True)
-
+        with TemporaryDirectory() as temporary:
+            if is_zipped:
+                fmu_filename = extract(fmu_filename, unzipdir=temporary)
+            instantiate_fmi2_instances([fmu_filename] * 3)
     except Exception as e:
-        print(f"TEST FAILED - fmi2_instantiate_multiple - instantiation: {e}")
+        fail_print("fmi2_instantiate_multiple", e)
 
-        if is_zipped:
-            rmtree(fmu_filename, ignore_errors=True)
 
-        return
-
+def fmi2_instantiate_distinct_fmus(fmu_filename, is_zipped):
     try:
-        fmu_1.terminate()
-        fmu_1.freeInstance()
-        fmu_2.terminate()
-        fmu_2.freeInstance()
-        fmu_3.terminate()
-        fmu_3.freeInstance()
-
+        with TemporaryDirectory() as temporary:
+            directories = []
+            for index in range(2):
+                destination = f"{temporary}/fmu_{index}"
+                if is_zipped:
+                    extract(fmu_filename, unzipdir=destination)
+                else:
+                    copytree(fmu_filename, destination)
+                directories.append(destination)
+            instantiate_fmi2_instances(directories)
     except Exception as e:
-        print(f"TEST FAILED - fmi2_instantiate_multiple - termination: {e}")
-
-    if is_zipped:
-        rmtree(fmu_filename, ignore_errors=True)
+        fail_print("fmi2_instantiate_distinct_fmus", e)
 
 """Asserts that the given FMU is version FMI3.
 

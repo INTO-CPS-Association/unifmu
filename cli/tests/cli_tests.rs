@@ -94,6 +94,14 @@ fn test_instantiate_multiple() {
     fmu_python_test(fmu, "fmi2_instantiate_multiple");
 }
 
+#[for_each_fmu(include: fmi2, local)]
+#[test]
+fn test_instantiate_distinct_fmus() {
+    let fmu = WildFmu{};
+
+    fmu_python_test(fmu, "fmi2_instantiate_distinct_fmus");
+}
+
 #[for_each_fmu(include: fmi2, distributed, blackbox)]
 #[test]
 fn test_instantiate_multiple() {
