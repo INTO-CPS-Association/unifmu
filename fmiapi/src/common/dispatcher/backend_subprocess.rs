@@ -63,32 +63,6 @@ impl BackendSubprocess {
         ));
 
         #[cfg(windows)]
-        if std::env::var_os("UNIFMU_WINDOWS_DISABLE_OUTPUT_CAPTURE").as_deref()
-            == Some(std::ffi::OsStr::new("1"))
-        {
-            tracing::warn!("Windows diagnostic: backend output capture is disabled");
-            let subprocess = Popen::create(
-                launch_command,
-                PopenConfig {
-                    cwd: Some(resource_path.as_os_str().to_owned()),
-                    env: Some(env_vars),
-                    ..Default::default()
-                },
-            ).map_err(|error| SubprocessError::UnExecutableCommand(
-                format!("{:?}", launch_command), error,
-            ))?;
-            return Ok(Self {
-                polling_time: Duration::from_millis(100),
-                subprocess,
-                output_reader: None,
-                stop_output_reader: Arc::new(AtomicBool::new(false)),
-                output_dump: String::from("[backend output capture disabled for Windows diagnostic]"),
-            });
-        }
-
-        // Create the pipe separately on Windows so failures identify the API
-        // that failed, while keeping subprocess's output capture machinery.
-        #[cfg(windows)]
         let (output_reader_pipe, output_writer_pipe) = create_windows_output_pipe()?;
         #[cfg(windows)]
         let stdout = subprocess::Redirection::File(output_writer_pipe);
@@ -186,14 +160,41 @@ impl BackendSubprocess {
 
 #[cfg(windows)]
 fn create_windows_output_pipe() -> SubprocessResult<(std::fs::File, std::fs::File)> {
-    use std::os::windows::io::AsRawHandle;
-    use winapi::um::{handleapi::SetHandleInformation, winbase::HANDLE_FLAG_INHERIT};
+    use std::{os::windows::io::FromRawHandle, ptr};
+    use winapi::um::{
+        fileapi::{CreateFileW, OPEN_EXISTING},
+        handleapi::INVALID_HANDLE_VALUE,
+        namedpipeapi::CreateNamedPipeW,
+        winbase::{
+            FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND, PIPE_READMODE_BYTE,
+            PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+        },
+        winnt::GENERIC_WRITE,
+    };
 
-    let (reader, writer) = subprocess::make_pipe().map_err(SubprocessError::OutputPipeCreate)?;
-    let result = unsafe { SetHandleInformation(reader.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) };
-    if result == 0 {
-        return Err(SubprocessError::OutputPipeConfigure(io::Error::last_os_error()));
+    // Each DLL has its own static state, so a process-local counter is not
+    // sufficient to generate unique pipe names across separately loaded FMUs.
+    let name: Vec<u16> = format!(r"\\.\pipe\unifmu-output-{}", uuid::Uuid::new_v4())
+        .encode_utf16().chain(Some(0)).collect();
+    let reader = unsafe {
+        CreateNamedPipeW(
+            name.as_ptr(),
+            PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1, 4096, 4096, 0, ptr::null_mut(),
+        )
+    };
+    if reader == INVALID_HANDLE_VALUE {
+        return Err(SubprocessError::OutputPipeCreate("CreateNamedPipeW", io::Error::last_os_error()));
     }
+    let reader = unsafe { std::fs::File::from_raw_handle(reader) };
+    let writer = unsafe {
+        CreateFileW(name.as_ptr(), GENERIC_WRITE, 0, ptr::null_mut(), OPEN_EXISTING, 0, ptr::null_mut())
+    };
+    if writer == INVALID_HANDLE_VALUE {
+        return Err(SubprocessError::OutputPipeCreate("CreateFileW", io::Error::last_os_error()));
+    }
+    let writer = unsafe { std::fs::File::from_raw_handle(writer) };
     Ok((reader, writer))
 }
 
@@ -276,9 +277,7 @@ pub enum SubprocessError {
     NoPortGiven,
     UnExecutableCommand(String, PopenError),
     #[cfg(windows)]
-    OutputPipeCreate(io::Error),
-    #[cfg(windows)]
-    OutputPipeConfigure(io::Error),
+    OutputPipeCreate(&'static str, io::Error),
     OutputRead(io::Error),
     OutputReaderPanicked,
 }
@@ -315,9 +314,7 @@ impl Display for SubprocessError {
                 write!(f, "unable to start the backend subprocess using the specified command '{}'; {}", command, popen_error)
             }
             #[cfg(windows)]
-            Self::OutputPipeCreate(error) => write!(f, "Windows CreatePipe failed while creating backend output pipe: {error}"),
-            #[cfg(windows)]
-            Self::OutputPipeConfigure(error) => write!(f, "Windows SetHandleInformation failed for backend output pipe: {error}"),
+            Self::OutputPipeCreate(operation, error) => write!(f, "Windows {operation} failed while creating backend output pipe: {error}"),
             Self::OutputRead(error) => write!(f, "unable to capture or relay backend output: {error}"),
             Self::OutputReaderPanicked => write!(f, "backend output reader thread panicked"),
         }
@@ -337,6 +334,22 @@ mod tests {
 
     #[derive(Clone, Default)]
     struct RelayedOutput(Arc<Mutex<Vec<u8>>>);
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_output_pipes_are_independent() {
+        let mut pipes: Vec<_> = (0..64)
+            .map(|_| create_windows_output_pipe().unwrap())
+            .collect();
+        for (index, (_, writer)) in pipes.iter_mut().enumerate() {
+            writer.write_all(&[index as u8]).unwrap();
+        }
+        for (index, (reader, _)) in pipes.iter_mut().enumerate() {
+            let mut byte = [0];
+            reader.read_exact(&mut byte).unwrap();
+            assert_eq!(byte, [index as u8]);
+        }
+    }
 
     impl Write for RelayedOutput {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
