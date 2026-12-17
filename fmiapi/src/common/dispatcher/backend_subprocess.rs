@@ -9,7 +9,9 @@ use std::{
     time::Instant,
 };
 
-use subprocess::{Communicator, ExitStatus, Popen, PopenConfig, PopenError};
+use subprocess::{ExitStatus, Popen, PopenConfig, PopenError};
+#[cfg(not(windows))]
+use subprocess::Communicator;
 use tokio::time::{Duration, sleep};
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
@@ -62,13 +64,20 @@ impl BackendSubprocess {
             OsString::from(endpoint_port),
         ));
 
+        #[cfg(windows)]
+        let (output_reader_pipe, output_writer_pipe) = create_windows_output_pipe()?;
+        #[cfg(windows)]
+        let stdout = subprocess::Redirection::File(output_writer_pipe);
+        #[cfg(not(windows))]
+        let stdout = subprocess::Redirection::Pipe;
+
         let mut subprocess = match Popen::create(
             launch_command,
             PopenConfig {
                 cwd: Some(resource_path.as_os_str().to_owned()),
                 env: Some(env_vars),
                 stderr: subprocess::Redirection::Merge,
-                stdout: subprocess::Redirection::Pipe,
+                stdout,
                 ..Default::default()
             },
         ) {
@@ -81,9 +90,12 @@ impl BackendSubprocess {
             }
         };
 
+        #[cfg(not(windows))]
         let communicator = subprocess.communicate_start(None)
             .limit_size(4096)
             .limit_time(OUTPUT_POLL_TIME);
+        #[cfg(windows)]
+        let communicator = output_reader_pipe;
         let stop_output_reader = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&stop_output_reader);
         let output_reader = match thread::Builder::new()
@@ -146,6 +158,46 @@ impl BackendSubprocess {
     }
 }
 
+#[cfg(windows)]
+fn create_windows_output_pipe() -> SubprocessResult<(std::fs::File, std::fs::File)> {
+    use std::{os::windows::io::FromRawHandle, ptr};
+    use winapi::um::{
+        fileapi::{CreateFileW, OPEN_EXISTING},
+        handleapi::INVALID_HANDLE_VALUE,
+        namedpipeapi::CreateNamedPipeW,
+        winbase::{
+            FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND, PIPE_READMODE_BYTE,
+            PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+        },
+        winnt::GENERIC_WRITE,
+    };
+
+    // Each DLL has its own static state, so a process-local counter is not
+    // sufficient to generate unique pipe names across separately loaded FMUs.
+    let name: Vec<u16> = format!(r"\\.\pipe\unifmu-output-{}", uuid::Uuid::new_v4())
+        .encode_utf16().chain(Some(0)).collect();
+    let reader = unsafe {
+        CreateNamedPipeW(
+            name.as_ptr(),
+            PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1, 4096, 4096, 0, ptr::null_mut(),
+        )
+    };
+    if reader == INVALID_HANDLE_VALUE {
+        return Err(SubprocessError::OutputPipeCreate("CreateNamedPipeW", io::Error::last_os_error()));
+    }
+    let reader = unsafe { std::fs::File::from_raw_handle(reader) };
+    let writer = unsafe {
+        CreateFileW(name.as_ptr(), GENERIC_WRITE, 0, ptr::null_mut(), OPEN_EXISTING, 0, ptr::null_mut())
+    };
+    if writer == INVALID_HANDLE_VALUE {
+        return Err(SubprocessError::OutputPipeCreate("CreateFileW", io::Error::last_os_error()));
+    }
+    let writer = unsafe { std::fs::File::from_raw_handle(writer) };
+    Ok((reader, writer))
+}
+
 impl Drop for BackendSubprocess {
     fn drop(&mut self) {
         // Do not wait indefinitely for a backend that is still running.
@@ -168,13 +220,46 @@ impl Drop for BackendSubprocess {
     }
 }
 
+struct OutputTail {
+    bytes: VecDeque<u8>,
+    truncated: bool,
+}
+
+impl OutputTail {
+    fn new() -> Self {
+        Self { bytes: VecDeque::with_capacity(OUTPUT_LIMIT), truncated: false }
+    }
+
+    fn relay(&mut self, bytes: &[u8], relay: &mut impl io::Write) -> io::Result<()> {
+        relay.write_all(bytes)?;
+        relay.flush()?;
+        let overflow = (self.bytes.len() + bytes.len()).saturating_sub(OUTPUT_LIMIT);
+        if overflow > 0 {
+            self.bytes.drain(..overflow);
+            self.truncated = true;
+        }
+        self.bytes.extend(bytes);
+        Ok(())
+    }
+
+    fn finish(mut self) -> String {
+        let mut message = if self.truncated {
+            String::from("[backend output truncated; showing last 65536 bytes]\n")
+        } else {
+            String::new()
+        };
+        message.push_str(&String::from_utf8_lossy(self.bytes.make_contiguous()));
+        message
+    }
+}
+
+#[cfg(not(windows))]
 fn capture_output(
     mut communicator: Communicator,
     stop: &AtomicBool,
     mut relay: impl io::Write,
 ) -> io::Result<String> {
-    let mut output = VecDeque::with_capacity(OUTPUT_LIMIT);
-    let mut truncated = false;
+    let mut output = OutputTail::new();
     let mut stopping_since = None;
     loop {
         // A descendant may inherit the pipe after the backend exits. Allow a
@@ -195,26 +280,59 @@ fn capture_output(
             Err(error) => return Err(error.error),
         };
         if let Some(bytes) = capture.0 {
-            relay.write_all(&bytes)?;
-            relay.flush()?;
-            let overflow = (output.len() + bytes.len()).saturating_sub(OUTPUT_LIMIT);
-            if overflow > 0 {
-                output.drain(..overflow);
-                truncated = true;
-            }
-            output.extend(bytes);
+            output.relay(&bytes, &mut relay)?;
         }
         if eof {
             break;
         }
     }
-    let mut message = if truncated {
-        String::from("[backend output truncated; showing last 65536 bytes]\n")
-    } else {
-        String::new()
-    };
-    message.push_str(&String::from_utf8_lossy(output.make_contiguous()));
-    Ok(message)
+    Ok(output.finish())
+}
+
+#[cfg(windows)]
+fn capture_output(
+    mut reader: std::fs::File,
+    stop: &AtomicBool,
+    mut relay: impl io::Write,
+) -> io::Result<String> {
+    use std::{io::Read, os::windows::io::AsRawHandle, ptr};
+    use winapi::{shared::winerror::{ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED}, um::namedpipeapi::PeekNamedPipe};
+
+    let mut output = OutputTail::new();
+    let mut buffer = [0; 4096];
+    let mut stopping_since = None;
+    // The child writes synchronously; polling avoids a blocking read so that
+    // shutdown remains bounded even if another process retains the writer.
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            let since = stopping_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= OUTPUT_POLL_TIME {
+                break;
+            }
+        }
+        let mut available = 0;
+        let result = unsafe {
+            PeekNamedPipe(reader.as_raw_handle(), ptr::null_mut(), 0, ptr::null_mut(), &mut available, ptr::null_mut())
+        };
+        if result == 0 {
+            let error = io::Error::last_os_error();
+            if matches!(error.raw_os_error(), Some(code) if code == ERROR_BROKEN_PIPE as i32 || code == ERROR_PIPE_NOT_CONNECTED as i32) {
+                break;
+            }
+            return Err(error);
+        }
+        if available == 0 {
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        let length = (available as usize).min(buffer.len());
+        let count = reader.read(&mut buffer[..length])?;
+        if count == 0 {
+            break;
+        }
+        output.relay(&buffer[..count], &mut relay)?;
+    }
+    Ok(output.finish())
 }
 
 type SubprocessResult<T> = Result<T, SubprocessError>;
@@ -224,6 +342,8 @@ pub enum SubprocessError {
     UnexpectedExit(ExitStatus, String),
     NoPortGiven,
     UnExecutableCommand(String, PopenError),
+    #[cfg(windows)]
+    OutputPipeCreate(&'static str, io::Error),
     OutputRead(io::Error),
     OutputReaderPanicked,
 }
@@ -259,6 +379,8 @@ impl Display for SubprocessError {
             Self::UnExecutableCommand(command, popen_error) => {
                 write!(f, "unable to start the backend subprocess using the specified command '{}'; {}", command, popen_error)
             }
+            #[cfg(windows)]
+            Self::OutputPipeCreate(operation, error) => write!(f, "Windows {operation} failed while creating backend output pipe: {error}"),
             Self::OutputRead(error) => write!(f, "unable to capture or relay backend output: {error}"),
             Self::OutputReaderPanicked => write!(f, "backend output reader thread panicked"),
         }
@@ -278,6 +400,22 @@ mod tests {
 
     #[derive(Clone, Default)]
     struct RelayedOutput(Arc<Mutex<Vec<u8>>>);
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_output_pipes_are_independent() {
+        let mut pipes: Vec<_> = (0..64)
+            .map(|_| create_windows_output_pipe().unwrap())
+            .collect();
+        for (index, (_, writer)) in pipes.iter_mut().enumerate() {
+            writer.write_all(&[index as u8]).unwrap();
+        }
+        for (index, (reader, _)) in pipes.iter_mut().enumerate() {
+            let mut byte = [0];
+            reader.read_exact(&mut byte).unwrap();
+            assert_eq!(byte, [index as u8]);
+        }
+    }
 
     impl Write for RelayedOutput {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -353,6 +491,7 @@ mod tests {
                 Err(error) => panic!("unable to accept backend signal: {error}"),
             }
         };
+        signal.set_nonblocking(false).unwrap();
         signal.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let mut done = [0; 4];
         signal.read_exact(&mut done).unwrap();

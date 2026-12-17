@@ -128,6 +128,15 @@ The integration tests generate FMUs and exercise them through FMPy, plus
 VDMCheck validation. They require generated assets and the Python, Java, and .NET
 runtime dependencies for the tested backends.
 
+CI also runs the FMI2 multiple-instance regression on Linux, macOS, and Windows:
+three instances of one FMU and two separately generated FMUs are instantiated
+in the same FMPy process. To run the multiple-instance regression against a
+built CLI archive:
+
+```bash
+python cli/tests/python_tests/run_multiple_fmus.py target/unifmu-<target>-<version>.zip
+```
+
 ```bash
 cargo test
 ```
@@ -145,7 +154,8 @@ FMI calls. The combined output is relayed to the importer's stdout as it arrives
 (subject to the backend's own buffering). Unexpected-exit diagnostics retain the
 last 64 KiB of combined output and indicate when earlier output was truncated.
 This applies to both FMI2 and FMI3. Test pipe draining and diagnostic capture
-without Python or generated FMUs:
+without Python or generated FMUs. On Windows, output capture uses separately
+named pipes with random names so distinct FMU libraries do not share pipe names:
 
 ```bash
 cargo test --package fmiapi --lib common::dispatcher::backend_subprocess::tests
