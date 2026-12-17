@@ -1,13 +1,41 @@
 from common import barren_test, fail_print, uninstantiating_test, instantiating_test
 from contextlib import ExitStack
+from contextlib import contextmanager
 import ctypes
 from ctypes import c_uint8, c_ubyte
+import errno
+import os
 from fmpy import read_model_description, extract
 from fmpy.fmi2 import FMU2Slave
 from fmpy.fmi3 import FMU3Slave, fmi3ValueReference, fmi3UInt64, fmi3Float64, fmi3IntervalQualifier
 from shutil import copytree, rmtree
-from tempfile import TemporaryDirectory
+from tempfile import mkdtemp
+from time import monotonic, sleep
 from fmpy.fmi2 import fmi2OK
+
+@contextmanager
+def temporary_fmu_directory():
+    directory = mkdtemp()
+    try:
+        yield directory
+    finally:
+        deadline = monotonic() + 10
+        reported = False
+        while True:
+            try:
+                rmtree(directory)
+                break
+            except OSError as error:
+                if error.errno not in (errno.ENOTEMPTY, errno.EACCES, errno.EPERM, errno.ENOENT):
+                    raise
+                if not os.path.exists(directory):
+                    break
+                if monotonic() >= deadline:
+                    raise
+                if not reported:
+                    print(f"Waiting for FMU files to be released: {error}", flush=True)
+                    reported = True
+                sleep(0.1)
 
 ## Overwrites the clock related functions - a convenience as fmpy as of writing
 ## doesn't have simple convenient functions for clock related stuff.
@@ -341,7 +369,7 @@ def instantiate_fmi2_instances(fmu_directories):
 
 def fmi2_instantiate_multiple(fmu_filename, is_zipped):
     try:
-        with TemporaryDirectory() as temporary:
+        with temporary_fmu_directory() as temporary:
             if is_zipped:
                 fmu_filename = extract(fmu_filename, unzipdir=temporary)
             instantiate_fmi2_instances([fmu_filename] * 3)
@@ -351,7 +379,7 @@ def fmi2_instantiate_multiple(fmu_filename, is_zipped):
 
 def fmi2_instantiate_distinct_fmus(fmu_filename, is_zipped):
     try:
-        with TemporaryDirectory() as temporary:
+        with temporary_fmu_directory() as temporary:
             directories = []
             for index in range(2):
                 destination = f"{temporary}/fmu_{index}"
