@@ -74,7 +74,7 @@ jobs:
       run: ./test.sh --package unifmu --test cli_tests test_java_fmi
 
   multiple-fmu-tests:
-    name: Multiple FMUs (${{ matrix.platform.os }}, ${{ matrix.scenario }})
+    name: Multiple FMUs (${{ matrix.platform.os }}, ${{ matrix.scenario }}, capture ${{ matrix.output_capture }})
     needs: build
     runs-on: ${{ matrix.platform.os }}
     timeout-minutes: 15
@@ -82,6 +82,7 @@ jobs:
       fail-fast: false
       matrix:
         scenario: [same, distinct]
+        output_capture: [enabled]
         platform:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
@@ -89,6 +90,12 @@ jobs:
             target: aarch64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-gnu
+        include:
+          - scenario: distinct
+            output_capture: disabled
+            platform:
+              os: windows-latest
+              target: x86_64-pc-windows-gnu
     steps:
     - uses: actions/checkout@v6
     - uses: actions/download-artifact@v6
@@ -104,6 +111,9 @@ jobs:
       run: python -m unittest discover -s cli/tests/python_tests -p test_multiple_fmus.py
     - name: Test same and distinct FMUs
       shell: bash
+      env:
+        UNIFMU_WINDOWS_DISABLE_OUTPUT_CAPTURE: ${{ matrix.output_capture == 'disabled' && '1' || '0' }}
       run: |
+        echo "Backend output capture: ${{ matrix.output_capture }}"
         version="$(python scripts/version.py)"
         python cli/tests/python_tests/run_multiple_fmus.py "target/unifmu-${{ matrix.platform.target }}-${version}.zip" --scenario "${{ matrix.scenario }}"

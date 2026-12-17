@@ -62,6 +62,30 @@ impl BackendSubprocess {
             OsString::from(endpoint_port),
         ));
 
+        #[cfg(windows)]
+        if std::env::var_os("UNIFMU_WINDOWS_DISABLE_OUTPUT_CAPTURE").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        {
+            tracing::warn!("Windows diagnostic: backend output capture is disabled");
+            let subprocess = Popen::create(
+                launch_command,
+                PopenConfig {
+                    cwd: Some(resource_path.as_os_str().to_owned()),
+                    env: Some(env_vars),
+                    ..Default::default()
+                },
+            ).map_err(|error| SubprocessError::UnExecutableCommand(
+                format!("{:?}", launch_command), error,
+            ))?;
+            return Ok(Self {
+                polling_time: Duration::from_millis(100),
+                subprocess,
+                output_reader: None,
+                stop_output_reader: Arc::new(AtomicBool::new(false)),
+                output_dump: String::from("[backend output capture disabled for Windows diagnostic]"),
+            });
+        }
+
         // Create the pipe separately on Windows so failures identify the API
         // that failed, while keeping subprocess's output capture machinery.
         #[cfg(windows)]
