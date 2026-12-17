@@ -27,6 +27,9 @@ tracing-subscriber = { version = "0.3", features = ["registry", "std"] }
 url = "2.5"
 zeromq = { version = "0.7", default-features = false, features = ["tokio-runtime", "tcp-transport"] }
 
+[target.'cfg(windows)'.dependencies]
+winapi = { version = "0.3", features = ["handleapi", "winbase"] }
+
 [dev-dependencies]
 fmi2_logger_test = { path = "tests/logger_callback" }
 tempfile = "3"

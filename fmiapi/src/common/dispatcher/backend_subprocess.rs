@@ -62,13 +62,22 @@ impl BackendSubprocess {
             OsString::from(endpoint_port),
         ));
 
+        // Create the pipe separately on Windows so failures identify the API
+        // that failed, while keeping subprocess's output capture machinery.
+        #[cfg(windows)]
+        let (output_reader_pipe, output_writer_pipe) = create_windows_output_pipe()?;
+        #[cfg(windows)]
+        let stdout = subprocess::Redirection::File(output_writer_pipe);
+        #[cfg(not(windows))]
+        let stdout = subprocess::Redirection::Pipe;
+
         let mut subprocess = match Popen::create(
             launch_command,
             PopenConfig {
                 cwd: Some(resource_path.as_os_str().to_owned()),
                 env: Some(env_vars),
                 stderr: subprocess::Redirection::Merge,
-                stdout: subprocess::Redirection::Pipe,
+                stdout,
                 ..Default::default()
             },
         ) {
@@ -80,6 +89,11 @@ impl BackendSubprocess {
                 ))
             }
         };
+
+        #[cfg(windows)]
+        {
+            subprocess.stdout = Some(output_reader_pipe);
+        }
 
         let communicator = subprocess.communicate_start(None)
             .limit_size(4096)
@@ -144,6 +158,19 @@ impl BackendSubprocess {
         }
         Ok(())
     }
+}
+
+#[cfg(windows)]
+fn create_windows_output_pipe() -> SubprocessResult<(std::fs::File, std::fs::File)> {
+    use std::os::windows::io::AsRawHandle;
+    use winapi::um::{handleapi::SetHandleInformation, winbase::HANDLE_FLAG_INHERIT};
+
+    let (reader, writer) = subprocess::make_pipe().map_err(SubprocessError::OutputPipeCreate)?;
+    let result = unsafe { SetHandleInformation(reader.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) };
+    if result == 0 {
+        return Err(SubprocessError::OutputPipeConfigure(io::Error::last_os_error()));
+    }
+    Ok((reader, writer))
 }
 
 impl Drop for BackendSubprocess {
@@ -224,6 +251,10 @@ pub enum SubprocessError {
     UnexpectedExit(ExitStatus, String),
     NoPortGiven,
     UnExecutableCommand(String, PopenError),
+    #[cfg(windows)]
+    OutputPipeCreate(io::Error),
+    #[cfg(windows)]
+    OutputPipeConfigure(io::Error),
     OutputRead(io::Error),
     OutputReaderPanicked,
 }
@@ -259,6 +290,10 @@ impl Display for SubprocessError {
             Self::UnExecutableCommand(command, popen_error) => {
                 write!(f, "unable to start the backend subprocess using the specified command '{}'; {}", command, popen_error)
             }
+            #[cfg(windows)]
+            Self::OutputPipeCreate(error) => write!(f, "Windows CreatePipe failed while creating backend output pipe: {error}"),
+            #[cfg(windows)]
+            Self::OutputPipeConfigure(error) => write!(f, "Windows SetHandleInformation failed for backend output pipe: {error}"),
             Self::OutputRead(error) => write!(f, "unable to capture or relay backend output: {error}"),
             Self::OutputReaderPanicked => write!(f, "backend output reader thread panicked"),
         }
