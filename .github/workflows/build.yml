@@ -69,8 +69,6 @@ jobs:
 
   macos-java-tests:
     name: Java protocol tests on macOS
-    # Temporarily disabled while investigating the Windows output tests.
-    if: ${{ false }}
     needs: build
     runs-on: macos-14
 
@@ -101,7 +99,8 @@ jobs:
         platform:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-          # Restore macOS after the Windows output-test investigation.
+          - os: macos-latest
+            target: aarch64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-gnu
     steps:

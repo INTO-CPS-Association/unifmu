@@ -301,6 +301,8 @@ fn capture_output(
     let mut output = OutputTail::new();
     let mut buffer = [0; 4096];
     let mut stopping_since = None;
+    // The child writes synchronously; polling avoids a blocking read so that
+    // shutdown remains bounded even if another process retains the writer.
     loop {
         if stop.load(Ordering::Relaxed) {
             let since = stopping_since.get_or_insert_with(Instant::now);
