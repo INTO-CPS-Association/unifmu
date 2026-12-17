@@ -9,7 +9,9 @@ use std::{
     time::Instant,
 };
 
-use subprocess::{Communicator, ExitStatus, Popen, PopenConfig, PopenError};
+use subprocess::{ExitStatus, Popen, PopenConfig, PopenError};
+#[cfg(not(windows))]
+use subprocess::Communicator;
 use tokio::time::{Duration, sleep};
 
 const OUTPUT_LIMIT: usize = 64 * 1024;
@@ -88,14 +90,12 @@ impl BackendSubprocess {
             }
         };
 
-        #[cfg(windows)]
-        {
-            subprocess.stdout = Some(output_reader_pipe);
-        }
-
+        #[cfg(not(windows))]
         let communicator = subprocess.communicate_start(None)
             .limit_size(4096)
             .limit_time(OUTPUT_POLL_TIME);
+        #[cfg(windows)]
+        let communicator = output_reader_pipe;
         let stop_output_reader = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&stop_output_reader);
         let output_reader = match thread::Builder::new()
@@ -220,13 +220,46 @@ impl Drop for BackendSubprocess {
     }
 }
 
+struct OutputTail {
+    bytes: VecDeque<u8>,
+    truncated: bool,
+}
+
+impl OutputTail {
+    fn new() -> Self {
+        Self { bytes: VecDeque::with_capacity(OUTPUT_LIMIT), truncated: false }
+    }
+
+    fn relay(&mut self, bytes: &[u8], relay: &mut impl io::Write) -> io::Result<()> {
+        relay.write_all(bytes)?;
+        relay.flush()?;
+        let overflow = (self.bytes.len() + bytes.len()).saturating_sub(OUTPUT_LIMIT);
+        if overflow > 0 {
+            self.bytes.drain(..overflow);
+            self.truncated = true;
+        }
+        self.bytes.extend(bytes);
+        Ok(())
+    }
+
+    fn finish(mut self) -> String {
+        let mut message = if self.truncated {
+            String::from("[backend output truncated; showing last 65536 bytes]\n")
+        } else {
+            String::new()
+        };
+        message.push_str(&String::from_utf8_lossy(self.bytes.make_contiguous()));
+        message
+    }
+}
+
+#[cfg(not(windows))]
 fn capture_output(
     mut communicator: Communicator,
     stop: &AtomicBool,
     mut relay: impl io::Write,
 ) -> io::Result<String> {
-    let mut output = VecDeque::with_capacity(OUTPUT_LIMIT);
-    let mut truncated = false;
+    let mut output = OutputTail::new();
     let mut stopping_since = None;
     loop {
         // A descendant may inherit the pipe after the backend exits. Allow a
@@ -247,26 +280,57 @@ fn capture_output(
             Err(error) => return Err(error.error),
         };
         if let Some(bytes) = capture.0 {
-            relay.write_all(&bytes)?;
-            relay.flush()?;
-            let overflow = (output.len() + bytes.len()).saturating_sub(OUTPUT_LIMIT);
-            if overflow > 0 {
-                output.drain(..overflow);
-                truncated = true;
-            }
-            output.extend(bytes);
+            output.relay(&bytes, &mut relay)?;
         }
         if eof {
             break;
         }
     }
-    let mut message = if truncated {
-        String::from("[backend output truncated; showing last 65536 bytes]\n")
-    } else {
-        String::new()
-    };
-    message.push_str(&String::from_utf8_lossy(output.make_contiguous()));
-    Ok(message)
+    Ok(output.finish())
+}
+
+#[cfg(windows)]
+fn capture_output(
+    mut reader: std::fs::File,
+    stop: &AtomicBool,
+    mut relay: impl io::Write,
+) -> io::Result<String> {
+    use std::{io::Read, os::windows::io::AsRawHandle, ptr};
+    use winapi::{shared::winerror::{ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED}, um::namedpipeapi::PeekNamedPipe};
+
+    let mut output = OutputTail::new();
+    let mut buffer = [0; 4096];
+    let mut stopping_since = None;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            let since = stopping_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= OUTPUT_POLL_TIME {
+                break;
+            }
+        }
+        let mut available = 0;
+        let result = unsafe {
+            PeekNamedPipe(reader.as_raw_handle(), ptr::null_mut(), 0, ptr::null_mut(), &mut available, ptr::null_mut())
+        };
+        if result == 0 {
+            let error = io::Error::last_os_error();
+            if matches!(error.raw_os_error(), Some(code) if code == ERROR_BROKEN_PIPE as i32 || code == ERROR_PIPE_NOT_CONNECTED as i32) {
+                break;
+            }
+            return Err(error);
+        }
+        if available == 0 {
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        let length = (available as usize).min(buffer.len());
+        let count = reader.read(&mut buffer[..length])?;
+        if count == 0 {
+            break;
+        }
+        output.relay(&buffer[..count], &mut relay)?;
+    }
+    Ok(output.finish())
 }
 
 type SubprocessResult<T> = Result<T, SubprocessError>;
@@ -425,6 +489,7 @@ mod tests {
                 Err(error) => panic!("unable to accept backend signal: {error}"),
             }
         };
+        signal.set_nonblocking(false).unwrap();
         signal.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let mut done = [0; 4];
         signal.read_exact(&mut done).unwrap();
